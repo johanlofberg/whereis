@@ -1,0 +1,40 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedInWithVerifiedEmail() {
+      return request.auth != null
+        && request.auth.token.email != null
+        && request.auth.token.email_verified == true;
+    }
+
+    function isOwnHousehold(householdId) {
+      return isSignedInWithVerifiedEmail()
+        && householdId == 'hh_' + request.auth.uid[0:12];
+    }
+
+    function isFirestoreHouseholdMember(householdId) {
+      return isSignedInWithVerifiedEmail()
+        && firestore.exists(/databases/(default)/documents/households/$(householdId))
+        && request.auth.token.email.lower() in
+           firestore.get(/databases/(default)/documents/households/$(householdId)).data.memberEmails;
+    }
+
+    function canAccessHousehold(householdId) {
+      return isOwnHousehold(householdId) || isFirestoreHouseholdMember(householdId);
+    }
+
+    match /households/{householdId}/photos/{fileName} {
+      allow read: if canAccessHousehold(householdId);
+      allow create, update: if canAccessHousehold(householdId)
+        && request.resource != null
+        && request.resource.size < 10 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+      allow delete: if canAccessHousehold(householdId);
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

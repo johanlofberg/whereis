@@ -1,0 +1,17 @@
+{
+  "name": "Where Is — AI-inventering",
+  "short_name": "Where Is",
+  "description": "Fota garage, förråd och uthus och låt AI hitta dina prylar senare.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#020617",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

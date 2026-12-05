@@ -1,0 +1,488 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures for the
+// "Where Is" household inventory application (Google Sign-In authentication):
+//
+// Collection: households
+// Document ID: {householdId} (e.g. "hh_<uidPrefix>")
+// Fields:
+//   - name: string (required, 1..80 chars) - Household display name
+//   - ownerUid: string (required, 1..128 chars, immutable, == auth.uid on create) - Creator UID
+//   - ownerEmail: string (required, valid lowercase email, <= 254 chars, immutable, == auth email on create) - Creator email
+//   - memberEmails: list<string> (required, 1..20 valid lowercase emails <= 254 chars, must include ownerEmail) - Authorized members
+//   - createdAt: number (required, > 0, immutable) - Epoch ms timestamp
+//
+// Subcollection: households/{householdId}/locations
+// Document ID: {locationId} (auto-generated)
+// Fields:
+//   - name: string (required, 1..80 chars) - Room or storage space name
+//   - description: string (required, 0..300 chars) - Optional description (may be empty string)
+//   - icon: string (required, enum: garage|shed|storage|attic|basement|workshop|outdoor|box) - Icon identifier
+//   - createdAt: number (required, > 0, immutable) - Epoch ms timestamp
+//
+// Subcollection: households/{householdId}/sessions
+// Document ID: {sessionId} (auto-generated)
+// Fields:
+//   - locationId: string (required, 1..128 chars, immutable) - Parent location ID
+//   - locationName: string (required, 1..80 chars) - Denormalized location name
+//   - title: string (required, 1..120 chars) - Inventory session title
+//   - note: string (required, 0..300 chars) - Optional session/zone note (may be empty string)
+//   - createdAt: number (required, > 0, immutable) - Epoch ms timestamp
+//   - photoCount: int (required, == 0 on create, 0..10000 on update) - Number of photos in session
+//
+// Subcollection: households/{householdId}/photos
+// Document ID: {photoId} (client-generated e.g. "ph_<ts>_<rand>")
+// Fields:
+//   - sessionId: string (required, 1..128 chars, immutable) - Parent session ID
+//   - locationId: string (required, 1..128 chars, immutable) - Parent location ID
+//   - locationName: string (required, 1..80 chars) - Denormalized location name
+//   - zoneNote: string (required, 0..300 chars) - Optional sub-zone note (may be empty string)
+//   - storagePath: string (required, scoped to households/{householdId}/photos/{photoId}.<ext>, immutable) - Storage object path
+//   - imageUrl: string (required, valid http(s) URL, 1..2048 chars, immutable) - Full image download URL
+//   - thumbnailUrl: string (required, valid http(s) URL, 1..2048 chars, immutable) - Thumbnail download URL
+//   - sceneSummary: string (required, 0..2000 chars) - AI-generated summary (empty string before analysis)
+//   - status: string (required, enum: uploading|analyzing|done|error) - Analysis lifecycle status
+//   - errorMessage: string (optional, 0..1000 chars) - Error details on failed analysis
+//   - width: int (required, 1..20000, immutable) - Image width in pixels
+//   - height: int (required, 1..20000, immutable) - Image height in pixels
+//   - capturedAt: number (required, > 0, immutable) - Photo capture epoch ms timestamp
+//   - analyzedAt: number (optional, > 0) - Epoch ms timestamp when analysis completed
+//
+// Subcollection: households/{householdId}/observations
+// Document ID: {observationId} (auto-generated)
+// Fields:
+//   - photoId: string (required, 1..128 chars, immutable) - Parent photo ID
+//   - sessionId: string (required, 1..128 chars, immutable) - Parent session ID
+//   - locationId: string (required, 1..128 chars, immutable) - Parent location ID
+//   - locationName: string (required, 1..80 chars) - Denormalized location name
+//   - name: string (required, 1..160 chars) - Item name
+//   - aliases: list<string> (required, 0..20 non-empty strings <= 100 chars each) - Searchable synonyms
+//   - category: string (required, enum of 10 Swedish ITEM_CATEGORIES) - Item category
+//   - description: string (required, 0..1000 chars) - Visual description
+//   - placement: string (required, 0..500 chars) - Exact placement within photo/room
+//   - box2d: list<number> (optional, exact length 4: [ymin, xmin, ymax, xmax] in 0..1000 with ymax > ymin and xmax > xmin)
+//   - confidence: string (required, enum: high|medium|low) - Detection confidence
+//   - observedAt: number (required, > 0, immutable) - Observation epoch ms timestamp
+//   - manuallyEdited: bool (optional) - True if manually added or edited by a user
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Require Google Sign-In with a verified email address
+    function isAuthenticated() {
+      return request.auth != null &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string &&
+        'email_verified' in request.auth.token &&
+        request.auth.token.email_verified == true;
+    }
+
+    // Normalized lowercase email of the authenticated user
+    function userEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    // Check if the authenticated user matches a specific UID
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the authenticated user is the owner of the existing household doc
+    function isHouseholdOwner() {
+      return isAuthenticated() && request.auth.uid == resource.data.ownerUid;
+    }
+
+    // Check if the authenticated user is a verified member of the parent household
+    // Also guards against orphaned subcollection access via exists()
+    function isHouseholdMember(householdId) {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/households/$(householdId)) &&
+        userEmail() in get(/databases/$(database)/documents/households/$(householdId)).data.memberEmails;
+    }
+
+    // Verify ownerUid matches the authenticated user on create
+    function uidUnchanged() {
+      return request.resource.data.ownerUid == request.auth.uid;
+    }
+
+    // Ensure ownerUid is not modified on update
+    function uidNotModified() {
+      return request.resource.data.ownerUid == resource.data.ownerUid;
+    }
+
+    // Validate that the document contains only allowed keys
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Validate that all required keys are present
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Ensure immutable fields were not modified on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate string length bounds
+    function validStringLength(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Validate an optional string field if present
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) || validStringLength(data[field], minLen, maxLen);
+    }
+
+    // Validate an http(s) URL with size cap
+    function isValidUrl(url) {
+      return url is string &&
+        url.size() >= 8 &&
+        url.size() <= 2048 &&
+        (url.matches('^https://.*') || url.matches('^http://.*'));
+    }
+
+    // Validate lowercase email format and length
+    function isValidLowerEmail(email) {
+      return email is string &&
+        email.size() >= 5 &&
+        email.size() <= 254 &&
+        email == email.lower() &&
+        email.matches('^[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}$');
+    }
+
+    // Validate positive epoch millisecond timestamp (up to year 2100)
+    function isValidTimestampMs(val) {
+      return val is number && val > 0 && val <= 4102444800000;
+    }
+
+    // Validate an optional epoch millisecond timestamp field
+    function isValidOptionalTimestampMs(data, field) {
+      return !(field in data) || isValidTimestampMs(data[field]);
+    }
+
+    // Validate a single element in memberEmails (bounded up to 20 entries)
+    function isValidMemberEmailAt(emails, idx) {
+      return emails.size() <= idx || isValidLowerEmail(emails[idx]);
+    }
+
+    // Deep inspection of memberEmails list (1..20 valid lowercase emails)
+    function isValidMemberEmails(emails) {
+      return emails is list &&
+        emails.size() >= 1 &&
+        emails.size() <= 20 &&
+        isValidMemberEmailAt(emails, 0) &&
+        isValidMemberEmailAt(emails, 1) &&
+        isValidMemberEmailAt(emails, 2) &&
+        isValidMemberEmailAt(emails, 3) &&
+        isValidMemberEmailAt(emails, 4) &&
+        isValidMemberEmailAt(emails, 5) &&
+        isValidMemberEmailAt(emails, 6) &&
+        isValidMemberEmailAt(emails, 7) &&
+        isValidMemberEmailAt(emails, 8) &&
+        isValidMemberEmailAt(emails, 9) &&
+        isValidMemberEmailAt(emails, 10) &&
+        isValidMemberEmailAt(emails, 11) &&
+        isValidMemberEmailAt(emails, 12) &&
+        isValidMemberEmailAt(emails, 13) &&
+        isValidMemberEmailAt(emails, 14) &&
+        isValidMemberEmailAt(emails, 15) &&
+        isValidMemberEmailAt(emails, 16) &&
+        isValidMemberEmailAt(emails, 17) &&
+        isValidMemberEmailAt(emails, 18) &&
+        isValidMemberEmailAt(emails, 19);
+    }
+
+    // Validate a single element in observation aliases (bounded up to 20 entries)
+    function isValidAliasAt(aliases, idx) {
+      return aliases.size() <= idx || validStringLength(aliases[idx], 1, 100);
+    }
+
+    // Deep inspection of observation aliases list (0..20 non-empty strings)
+    function isValidAliases(aliases) {
+      return aliases is list &&
+        aliases.size() <= 20 &&
+        isValidAliasAt(aliases, 0) &&
+        isValidAliasAt(aliases, 1) &&
+        isValidAliasAt(aliases, 2) &&
+        isValidAliasAt(aliases, 3) &&
+        isValidAliasAt(aliases, 4) &&
+        isValidAliasAt(aliases, 5) &&
+        isValidAliasAt(aliases, 6) &&
+        isValidAliasAt(aliases, 7) &&
+        isValidAliasAt(aliases, 8) &&
+        isValidAliasAt(aliases, 9) &&
+        isValidAliasAt(aliases, 10) &&
+        isValidAliasAt(aliases, 11) &&
+        isValidAliasAt(aliases, 12) &&
+        isValidAliasAt(aliases, 13) &&
+        isValidAliasAt(aliases, 14) &&
+        isValidAliasAt(aliases, 15) &&
+        isValidAliasAt(aliases, 16) &&
+        isValidAliasAt(aliases, 17) &&
+        isValidAliasAt(aliases, 18) &&
+        isValidAliasAt(aliases, 19);
+    }
+
+    // Validate optional normalized 2D bounding box [ymin, xmin, ymax, xmax] in 0..1000
+    function isValidOptionalBox2d(data) {
+      return !('box2d' in data) || (
+        data.box2d is list &&
+        data.box2d.size() == 4 &&
+        data.box2d[0] is number && data.box2d[0] >= 0 && data.box2d[0] <= 1000 &&
+        data.box2d[1] is number && data.box2d[1] >= 0 && data.box2d[1] <= 1000 &&
+        data.box2d[2] is number && data.box2d[2] >= 0 && data.box2d[2] <= 1000 &&
+        data.box2d[3] is number && data.box2d[3] >= 0 && data.box2d[3] <= 1000 &&
+        data.box2d[2] > data.box2d[0] &&
+        data.box2d[3] > data.box2d[1]
+      );
+    }
+
+    // Validate storagePath is strictly scoped to this household and photoId
+    function isScopedPhotoStoragePath(path, householdId, photoId) {
+      return path is string &&
+        path.size() <= 300 &&
+        (
+          path == 'households/' + householdId + '/photos/' + photoId + '.jpg' ||
+          path == 'households/' + householdId + '/photos/' + photoId + '.jpeg' ||
+          path == 'households/' + householdId + '/photos/' + photoId + '.png' ||
+          path == 'households/' + householdId + '/photos/' + photoId + '.webp'
+        );
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidHousehold(data) {
+      let allowed = ['name', 'ownerUid', 'ownerEmail', 'memberEmails', 'createdAt'];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, allowed) &&
+        validStringLength(data.name, 1, 80) &&
+        validStringLength(data.ownerUid, 1, 128) &&
+        isValidLowerEmail(data.ownerEmail) &&
+        isValidMemberEmails(data.memberEmails) &&
+        data.ownerEmail in data.memberEmails &&
+        isValidTimestampMs(data.createdAt);
+    }
+
+    function isValidLocation(data) {
+      let allowed = ['name', 'description', 'icon', 'createdAt'];
+      let validIcons = [
+        'garage', 'shed', 'storage', 'attic',
+        'basement', 'workshop', 'outdoor', 'box'
+      ];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, allowed) &&
+        validStringLength(data.name, 1, 80) &&
+        validStringLength(data.description, 0, 300) &&
+        data.icon is string && data.icon in validIcons &&
+        isValidTimestampMs(data.createdAt);
+    }
+
+    function isValidSession(data) {
+      let allowed = ['locationId', 'locationName', 'title', 'note', 'createdAt', 'photoCount'];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, allowed) &&
+        validStringLength(data.locationId, 1, 128) &&
+        validStringLength(data.locationName, 1, 80) &&
+        validStringLength(data.title, 1, 120) &&
+        validStringLength(data.note, 0, 300) &&
+        isValidTimestampMs(data.createdAt) &&
+        data.photoCount is int && data.photoCount >= 0 && data.photoCount <= 10000;
+    }
+
+    function isValidPhoto(data, householdId, photoId) {
+      let allowed = [
+        'sessionId', 'locationId', 'locationName', 'zoneNote',
+        'storagePath', 'imageUrl', 'thumbnailUrl', 'sceneSummary',
+        'status', 'errorMessage', 'width', 'height', 'capturedAt', 'analyzedAt'
+      ];
+      let required = [
+        'sessionId', 'locationId', 'locationName', 'zoneNote',
+        'storagePath', 'imageUrl', 'thumbnailUrl', 'sceneSummary',
+        'status', 'width', 'height', 'capturedAt'
+      ];
+      let validStatuses = ['uploading', 'analyzing', 'done', 'error'];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, required) &&
+        validStringLength(data.sessionId, 1, 128) &&
+        validStringLength(data.locationId, 1, 128) &&
+        validStringLength(data.locationName, 1, 80) &&
+        validStringLength(data.zoneNote, 0, 300) &&
+        isScopedPhotoStoragePath(data.storagePath, householdId, photoId) &&
+        isValidUrl(data.imageUrl) &&
+        isValidUrl(data.thumbnailUrl) &&
+        validStringLength(data.sceneSummary, 0, 2000) &&
+        data.status is string && data.status in validStatuses &&
+        isValidOptionalString(data, 'errorMessage', 0, 1000) &&
+        data.width is int && data.width > 0 && data.width <= 20000 &&
+        data.height is int && data.height > 0 && data.height <= 20000 &&
+        isValidTimestampMs(data.capturedAt) &&
+        isValidOptionalTimestampMs(data, 'analyzedAt');
+    }
+
+    function isValidPhotoStatusTransition(prevStatus, nextStatus) {
+      return prevStatus == nextStatus ||
+        (prevStatus == 'uploading' && nextStatus in ['analyzing', 'done', 'error']) ||
+        (prevStatus == 'analyzing' && nextStatus in ['done', 'error']) ||
+        (prevStatus in ['done', 'error'] && nextStatus == 'analyzing');
+    }
+
+    function isValidObservation(data) {
+      let allowed = [
+        'photoId', 'sessionId', 'locationId', 'locationName',
+        'name', 'aliases', 'category', 'description', 'placement',
+        'box2d', 'confidence', 'observedAt', 'manuallyEdited'
+      ];
+      let required = [
+        'photoId', 'sessionId', 'locationId', 'locationName',
+        'name', 'aliases', 'category', 'description', 'placement',
+        'confidence', 'observedAt'
+      ];
+      let validCategories = [
+        'Handverktyg',
+        'Elverktyg',
+        'Skruv & fästelement',
+        'Trädgård & utomhus',
+        'Färg & kemi',
+        'El & belysning',
+        'Bil & cykel',
+        'Sport & fritid',
+        'Förvaring & lådor',
+        'Övrigt'
+      ];
+      let validConfidences = ['high', 'medium', 'low'];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, required) &&
+        validStringLength(data.photoId, 1, 128) &&
+        validStringLength(data.sessionId, 1, 128) &&
+        validStringLength(data.locationId, 1, 128) &&
+        validStringLength(data.locationName, 1, 80) &&
+        validStringLength(data.name, 1, 160) &&
+        isValidAliases(data.aliases) &&
+        data.category is string && data.category in validCategories &&
+        validStringLength(data.description, 0, 1000) &&
+        validStringLength(data.placement, 0, 500) &&
+        isValidOptionalBox2d(data) &&
+        data.confidence is string && data.confidence in validConfidences &&
+        isValidTimestampMs(data.observedAt) &&
+        (!('manuallyEdited' in data) || data.manuallyEdited is bool);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /households/{householdId} {
+      // Supports get and array-contains list query on memberEmails
+      allow read: if isAuthenticated() &&
+        userEmail() in resource.data.memberEmails;
+
+      // Any verified signed-in user may create their own household
+      allow create: if isAuthenticated() &&
+        isValidHousehold(request.resource.data) &&
+        uidUnchanged() &&
+        request.resource.data.ownerEmail == userEmail() &&
+        userEmail() in request.resource.data.memberEmails;
+
+      // Only the household owner may update household name or memberEmails
+      allow update: if isHouseholdOwner() &&
+        isOwner(resource.data.ownerUid) &&
+        isValidHousehold(request.resource.data) &&
+        uidNotModified() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'memberEmails']) &&
+        areImmutableFieldsUnchanged(['ownerUid', 'ownerEmail', 'createdAt']) &&
+        resource.data.ownerEmail in request.resource.data.memberEmails;
+
+      // Households cannot be deleted directly from the client
+      allow delete: if false;
+
+      // -------------------------------------------------------------
+      // Locations subcollection
+      // -------------------------------------------------------------
+      match /locations/{locationId} {
+        allow read: if isHouseholdMember(householdId);
+
+        allow create: if isHouseholdMember(householdId) &&
+          isValidLocation(request.resource.data);
+
+        allow update: if isHouseholdMember(householdId) &&
+          isValidLocation(request.resource.data) &&
+          areImmutableFieldsUnchanged(['createdAt']);
+
+        allow delete: if isHouseholdMember(householdId);
+      }
+
+      // -------------------------------------------------------------
+      // Inventory Sessions subcollection
+      // -------------------------------------------------------------
+      match /sessions/{sessionId} {
+        allow read: if isHouseholdMember(householdId);
+
+        allow create: if isHouseholdMember(householdId) &&
+          isValidSession(request.resource.data) &&
+          request.resource.data.photoCount == 0;
+
+        allow update: if isHouseholdMember(householdId) &&
+          isValidSession(request.resource.data) &&
+          areImmutableFieldsUnchanged(['createdAt', 'locationId']);
+
+        allow delete: if isHouseholdMember(householdId);
+      }
+
+      // -------------------------------------------------------------
+      // Photos subcollection
+      // -------------------------------------------------------------
+      match /photos/{photoId} {
+        allow read: if isHouseholdMember(householdId);
+
+        allow create: if isHouseholdMember(householdId) &&
+          isValidPhoto(request.resource.data, householdId, photoId) &&
+          request.resource.data.status in ['uploading', 'analyzing'];
+
+        allow update: if isHouseholdMember(householdId) &&
+          isValidPhoto(request.resource.data, householdId, photoId) &&
+          isValidPhotoStatusTransition(resource.data.status, request.resource.data.status) &&
+          areImmutableFieldsUnchanged([
+            'sessionId', 'locationId', 'storagePath',
+            'imageUrl', 'thumbnailUrl', 'width', 'height', 'capturedAt'
+          ]);
+
+        allow delete: if isHouseholdMember(householdId);
+      }
+
+      // -------------------------------------------------------------
+      // Observations subcollection
+      // -------------------------------------------------------------
+      match /observations/{observationId} {
+        allow read: if isHouseholdMember(householdId);
+
+        allow create: if isHouseholdMember(householdId) &&
+          isValidObservation(request.resource.data);
+
+        allow update: if isHouseholdMember(householdId) &&
+          isValidObservation(request.resource.data) &&
+          areImmutableFieldsUnchanged(['photoId', 'sessionId', 'locationId', 'observedAt']);
+
+        allow delete: if isHouseholdMember(householdId);
+      }
+    }
+
+    // Default deny for all other paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
